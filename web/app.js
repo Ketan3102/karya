@@ -6,7 +6,7 @@
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
-const SOURCE = { slack: 'Slack', gmail: 'Gmail', linear: 'Linear', calendar: 'Calendar', claude: 'Claude', codex: 'Codex', manual: 'Board', github: 'GitHub', git: 'Git' };
+const SOURCE = { slack: 'Slack', gmail: 'Gmail', linear: 'Linear', sheet: 'Sheet', calendar: 'Calendar', claude: 'Claude', codex: 'Codex', manual: 'Board', github: 'GitHub', git: 'Git' };
 const STATUS_LABEL = { todo: 'To do', doing: 'Doing', waiting: 'Waiting', done: 'Done' };
 
 let board = null;

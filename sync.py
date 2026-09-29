@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Pull asks from Slack, Gmail and Linear into Kārya, close what is finished,
-then send the reminder digest.
+"""Pull asks from Slack, Gmail, Linear and Google Sheets into Kārya, close
+what is finished, then send the reminder digest.
 
 The reading and judging is done by a headless Claude run using the Slack,
 Gmail and Linear connectors already signed in to this account, so there are
@@ -39,11 +39,17 @@ READ_TOOLS = [
     "mcp__claude_ai_Linear__list_issues",
     "mcp__claude_ai_Linear__get_issue",
     "mcp__claude_ai_Linear__list_comments",
+    "mcp__claude_ai_Google_Drive__download_file_content",
+    "mcp__claude_ai_Google_Drive__get_file_metadata",
 ]
 DENY = ["Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch", "Agent",
         "mcp__claude_ai_Slack__slack_send_message", "mcp__claude_ai_Slack__slack_schedule_message",
         "mcp__claude_ai_Gmail__send_message", "mcp__claude_ai_Gmail__reply", "mcp__claude_ai_Linear__save_issue",
-        "mcp__claude_ai_Linear__save_comment", "mcp__karya"]
+        "mcp__claude_ai_Linear__save_comment", "mcp__karya",
+        "mcp__claude_ai_Google_Drive__create_file", "mcp__claude_ai_Google_Drive__update_file",
+        "mcp__claude_ai_Google_Drive__copy_file", "mcp__claude_ai_Google_Drive__share_file",
+        "mcp__claude_ai_Google_Drive__trash_file"]
+SOURCES = ("slack", "gmail", "linear", "sheet")  # what the sync reads, closes and pings about
 # The user-level CLAUDE.md asks interactive sessions to speak summaries and to
 # log their work in Kārya. Neither applies to this job.
 JOB_NOTE = ("You are running as an unattended background job, not an interactive session. "
@@ -58,7 +64,7 @@ SCHEMA = {
             "type": "object",
             "required": ["source", "source_ref", "title", "priority", "reason"],
             "properties": {
-                "source": {"type": "string", "enum": ["slack", "gmail", "linear"]},
+                "source": {"type": "string", "enum": list(SOURCES)},
                 "source_ref": {"type": "string"},
                 "title": {"type": "string"},
                 "due_date": {"type": ["string", "null"], "description": "YYYY-MM-DD or null"},
@@ -98,10 +104,11 @@ def build_prompt(store: Store, config: dict[str, Any], since: datetime) -> str:
     who = config.get("name") or "the user"
     examples = {"title": "Send the Q3 pricing deck to Sam", "ref": "ENG-2391", "project": "Acme, Website, Platform",
                 **(config.get("examples") or {})}
-    sources = [x.lower() for x in config.get("sources") or ["slack", "gmail", "linear"]]
+    sources = [x.lower() for x in config.get("sources") or ["slack", "gmail", "linear", "sheets"]]
     slack = "slack" in sources and bool(config.get("slack_user_id"))
     gmail = "gmail" in sources and bool(config.get("email"))
     linear = "linear" in sources and bool(config.get("linear_user"))
+    sheets = [sh for sh in config.get("sheets") or [] if sh.get("id")] if "sheets" in sources else []
     identity = ", ".join(part for part in (
         f"Slack user <@{config['slack_user_id']}>" if slack else "",
         f"email {config['email']}" if gmail else "",
@@ -113,10 +120,24 @@ def build_prompt(store: Store, config: dict[str, Any], since: datetime) -> str:
         steps.append(f"Gmail. Search `to:{config['email']} after:{since_local:%Y/%m/%d} -category:promotions -category:social -from:me` and read anything that might carry an ask or a deadline. Calendar invitations are not tasks unless they need preparation or a follow-up.")
     if linear:
         steps.append(f'Linear. List issues assigned to "{config["linear_user"]}" with updatedAt after {linear_since:%Y-%m-%d} (one call with that filter; do not page through the old backlog). Report the open ones as tasks with identifier, title, url, priority and dueDate, and use the ones now Done or Canceled for the reconcile step.')
-    steps.append("Reconcile. For every open Kārya task below that came from slack, gmail or linear, check whether it is now finished: the Linear issue is Done or Canceled, or the Slack or email thread shows it was delivered, answered or withdrawn. Put those in `completed` with its task_id and a one-line summary of what happened.")
+    if sheets:
+        listed = "\n".join(
+            f'   - "{sh.get("name") or sh["id"]}": file id {sh["id"]}, key column "{sh.get("key", "S. No")}", status column '
+            f'"{sh.get("status", "Status")}" (finished when it says {" or ".join(sh.get("done") or ["Done"])}), project '
+            f'{json.dumps(sh.get("project"))}, link {sh.get("url") or "https://docs.google.com/spreadsheets/d/" + sh["id"]}. '
+            f'Report rows whose key is greater than {sheet_cursor(store, sh)}.' for sh in sheets)
+        steps.append("Google Sheets. Each sheet below is an issue tracker: every row after the header is one issue someone "
+                     "raised. Call download_file_content with the file id and exportMimeType \"text/csv\" (it exports the "
+                     "first tab), once per sheet. Report EVERY row whose key is greater than the number given, as a task: "
+                     "a row in the tracker is an ask, so do not judge whether it is one. source = \"sheet\", source_ref = "
+                     "\"<file id>:<key>\", source_url = the link, project = the sheet's project, requester = whoever the "
+                     "row names as raising it, else null; notes = every filled column of the row, labelled. A row with an "
+                     "empty key is skipped.\n" + listed)
+    steps.append("Reconcile. For every open Kārya task below that came from slack, gmail, linear or sheet, check whether it is now finished: the Linear issue is Done or Canceled, the Slack or email thread shows it was delivered, answered or withdrawn, or the sheet row's status column says it is finished. Put those in `completed` with its task_id and a one-line summary of what happened.")
     numbered = "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
-    names = ", ".join(n for n, on in (("Slack", slack), ("Gmail", gmail), ("Linear", linear)) if on) or "no sources"
-    loads = ", ".join(f'"{n.lower()}"' for n, on in (("Slack", slack), ("Gmail", gmail), ("Linear", linear)) if on)
+    active = (("Slack", slack), ("Gmail", gmail), ("Linear", linear), ("Google Sheets", bool(sheets)))
+    names = ", ".join(n for n, on in active if on) or "no sources"
+    loads = ", ".join(f'"{"google drive" if n == "Google Sheets" else n.lower()}"' for n, on in active if on)
     own_channel = (f"Ignore channel {config['slack_channel_id']} entirely: it is Kārya's own reminder channel. "
                    if config.get("slack_channel_id") else "")
     return f"""You are the intake step of Kārya, {who}'s task tracker. Find every piece of work that other people expect from {who}, or that {who} promised to do, across {names}, and report it as JSON. You only read; you never post, reply or change anything.
@@ -134,7 +155,7 @@ What counts as a task: a concrete action someone is waiting on from {who}, or on
 
 For each task:
 - title: imperative, specific, at most 80 characters, naming the client or system when known (e.g. "{examples['title']}").
-- source_ref: slack = "<channel_id>:<thread root ts>" (the root, so replies in one thread stay one task); gmail = thread id; linear = issue identifier such as {examples['ref']}.
+- source_ref: slack = "<channel_id>:<thread root ts>" (the root, so replies in one thread stay one task); gmail = thread id; linear = issue identifier such as {examples['ref']}; sheet = "<file id>:<row key>".
 - source_url: the permalink, message viewUrl or issue url.
 - due_date: YYYY-MM-DD only when a deadline is stated or clearly implied, resolved against the date the message was sent ("by Friday" sent Monday 21 Sep 2026 is 2026-09-25; "EOD" is the day it was sent; "ASAP" is the day it was sent). Linear dueDate when set. Otherwise null.
 - due_time: HH:MM (24-hour, {local_now.tzname()}) only when a clock time is stated ("by 5pm" is 17:00, "before EOD" is not a time). Otherwise null.
@@ -142,7 +163,7 @@ For each task:
 - requester: the person asking. project: client or area if clear ({examples['project']}...).
 - reason: one line quoting or paraphrasing the ask, with its date.
 - notes: one or two lines on what is actually asked, keeping any codes, numbers and issue IDs. For Linear, summarise the description.
-- state: for Linear, todo (unstarted), doing (started, in review, in testing) or blocked. Null for Slack and Gmail.
+- state: for Linear, todo (unstarted), doing (started, in review, in testing) or blocked. Null for Slack, Gmail and sheets.
 - same_as_task_id: before reporting anything as new, check the open Kārya tasks below. If one is the same piece of work (finishing one would finish the other), give its id, even if it is worded completely differently or came from somewhere else: a Slack ask about a tracked Linear issue, a Linear issue for work already started in a Claude session. Related work, a parent issue or the same client is NOT the same work. A task that already tracks one Linear issue is never the same as a different Linear issue. Otherwise null.
 
 Repeats of already-tracked items are harmless and keep due dates fresh. Do not invent deadlines. When unsure whether something is an ask, include it with priority low and say why in reason.
@@ -268,10 +289,33 @@ def apply(store: Store, found: dict[str, Any], config: dict[str, Any] | None = N
             print(f"skip {item.get('source_ref')}: {exc}", file=sys.stderr)
     for item in found.get("completed", []):
         task = store.get(item.get("task_id", ""))
-        if task and task["open"] and task["source"] in ("slack", "gmail", "linear"):
+        if task and task["open"] and task["source"] in SOURCES:
             store.complete(task["id"], item.get("summary") or "Closed at the source", actor="sync")
             counts["closed"] += 1
     return counts
+
+
+def sheet_cursor(store: Store, sheet: dict[str, Any]) -> int:
+    """The last row key of this sheet Kārya has dealt with. It starts where the
+    sheet stood when it was added (``start_after``), so existing rows are never
+    imported, and only moves over rows that are recorded, so none is skipped."""
+    return int(store.kv_get(f"sheet_cursor:{sheet['id']}", sheet.get("start_after", 0)) or 0)
+
+
+def advance_sheet_cursors(store: Store, config: dict[str, Any]) -> dict[str, int]:
+    """Move each sheet's cursor over the rows now recorded, one key at a time:
+    a row the run missed stops it there, so the next run reports it again."""
+    moved = {}
+    for sheet in config.get("sheets") or []:
+        if not sheet.get("id"):
+            continue
+        cursor = start = sheet_cursor(store, sheet)
+        while store.by_source("sheet", f"{sheet['id']}:{cursor + 1}"):
+            cursor += 1
+        if cursor != start:
+            store.kv_set(f"sheet_cursor:{sheet['id']}", cursor)
+            moved[sheet.get("name") or sheet["id"]] = cursor
+    return moved
 
 
 def acquire() -> bool:
@@ -289,7 +333,7 @@ def acquire() -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Sync Slack, Gmail and Linear into Kārya")
+    parser = argparse.ArgumentParser(description="Sync Slack, Gmail, Linear and Google Sheets into Kārya")
     parser.add_argument("--dry-run", action="store_true", help="show what would change; write nothing")
     parser.add_argument("--no-notify", action="store_true")
     parser.add_argument("--since-days", type=float, help="override the look-back window")
@@ -330,6 +374,9 @@ def main() -> int:
             print(f"cost ${out.get('total_cost_usd', 0):.2f}", file=sys.stderr)
             return 0
         counts = apply(store, found, config)
+        moved = advance_sheet_cursors(store, config)
+        if moved:
+            print(f"sheets: {json.dumps(moved, ensure_ascii=False)}", flush=True)
         try:
             print(f"alarms: {alarms.reconcile(store)}", flush=True)
         except Exception as exc:  # noqa: BLE001 - reminders must not fail the sync

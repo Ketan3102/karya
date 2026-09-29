@@ -60,7 +60,7 @@ LABEL = {"title": "Title", "outcome": "Outcome", "notes": "Notes", "refs": "Refe
          "progress": "Progress", "note": "Note", "linked": "Linked", "updated": "Update", "merged": "Merged",
          "dropped": "Dropped", "started": "Started", "created": "Added", "completed": "Completed",
          "reopened": "Reopened"}
-SOURCE_NAME = {"slack": "Slack", "gmail": "Gmail", "linear": "Linear", "calendar": "Calendar", "claude": "Claude",
+SOURCE_NAME = {"slack": "Slack", "gmail": "Gmail", "linear": "Linear", "sheet": "Sheet", "calendar": "Calendar", "claude": "Claude",
                "codex": "Codex", "manual": "Board"}
 
 # Question scaffolding: "did we fix the login redirect yet?" searches for fix, login, redirect.

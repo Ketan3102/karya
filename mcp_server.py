@@ -59,7 +59,7 @@ TOOLS: list[dict[str, Any]] = [
          "title": {"type": "string"}, "notes": {"type": "string"}, "project": {"type": "string"},
          "new_task": {"type": "boolean", "description": "Create even though similar open tasks exist"},
          "due_date": DAY, "due_time": TIME, "planned_date": DAY, "priority": PRIORITY, "requester": {"type": "string"},
-         "source": {"type": "string", "description": "slack, gmail, linear, calendar, or leave empty"},
+         "source": {"type": "string", "description": "slack, gmail, linear, sheet, calendar, or leave empty"},
          "source_ref": {"type": "string"}, "source_url": {"type": "string"}, "space": SPACE}}},
     {"name": "karya_log",
      "description": "Record progress, a decision or a blocker on a task. Set status 'waiting' with waiting_on when blocked on someone.",

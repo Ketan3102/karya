@@ -35,7 +35,7 @@ import headless
 import slack_bot
 from store import ROOT, Store, load_config, local_date_of, now_utc, today, tz
 
-SOURCE_LABEL = {"slack": "Slack", "gmail": "Gmail", "linear": "Linear", "calendar": "Calendar",
+SOURCE_LABEL = {"slack": "Slack", "gmail": "Gmail", "linear": "Linear", "sheet": "Sheet", "calendar": "Calendar",
                 "claude": "Claude", "codex": "Codex", "manual": "Board"}
 
 
@@ -78,7 +78,7 @@ def build(store: Store, style: str = "md", *, on: date | None = None, morning: b
     last = store.last_notification()
     since = last["at"] if last else None
     all_open = store.list(limit=1000)
-    new = [] if morning else [t for t in all_open if since and t["created_at"] > since and t["source"] in ("slack", "gmail", "linear", "calendar")
+    new = [] if morning else [t for t in all_open if since and t["created_at"] > since and t["source"] in ("slack", "gmail", "linear", "sheet", "calendar")
                               and t.get("space", "work") == "work"]
     shown = {t["id"] for t in d["overdue"] + d["due_today"] + d["due_soon"]}
     urgent = [t for t in d["urgent"] if t["id"] not in shown]
@@ -241,7 +241,7 @@ def new_asks(store: Store, config: dict[str, Any]) -> str:
     # the tasks the previous ping already covered.
     fresh = [t for t in store.list(limit=1000)
              if since and t["created_at"] >= since and t["id"] not in already
-             and t["source"] in ("slack", "gmail", "linear", "calendar")]
+             and t["source"] in ("slack", "gmail", "linear", "sheet", "calendar")]
     store.kv_set("pinged_at", stamp)
     store.kv_set("pinged_ids", [t["id"] for t in fresh])
     if not since:

@@ -791,5 +791,57 @@ class Backfill(Temp):
         self.assertIsNone(mentions.for_pr(6999, "Globex", "anything"))
 
 
+class Sheets(Temp):
+    """A row added to an issue-tracker sheet becomes a task once, however often the sync sees it."""
+    sheet = {"id": "SHEET1", "name": "Acme issue tracker", "project": "Acme", "key": "S. No", "status": "Status",
+             "done": ["Done"], "start_after": 437}
+
+    def row(self, key, title="Fix missing tax line", **kw):
+        return {"source": "sheet", "source_ref": f"SHEET1:{key}", "title": title, "priority": "normal",
+                "reason": f"row {key}", "project": "Acme", **kw}
+
+    def apply(self, rows, completed=()):
+        import sync
+        with mock.patch.object(sync.headless, "judge", return_value={"decisions": []}):
+            counts = sync.apply(self.s, {"tasks": rows, "completed": list(completed), "summary": ""}, {})
+        return counts, sync.advance_sheet_cursors(self.s, {"sheets": [self.sheet]})
+
+    def test_prompt_asks_only_for_rows_after_the_cursor(self):
+        import sync
+        since = datetime.now(timezone.utc) - timedelta(hours=6)
+        prompt = sync.build_prompt(self.s, {**store_mod.load_config(), "sheets": [self.sheet]}, since)
+        self.assertIn('Report rows whose key is greater than 437', prompt)
+        self.assertIn('"<file id>:<key>"', prompt)
+        self.assertNotIn("Google Sheets. Each sheet", sync.build_prompt(self.s, store_mod.load_config(), since))
+
+    def test_new_rows_once_and_the_cursor_never_skips_one(self):
+        counts, moved = self.apply([self.row(438), self.row(439, "Fix EU rounding")])
+        self.assertEqual((counts["created"], moved), (2, {"Acme issue tracker": 439}))
+        counts, moved = self.apply([self.row(438), self.row(439, "Fix EU rounding")])   # seen again next run
+        self.assertEqual((counts["created"], counts["unchanged"], moved), (0, 2, {}))
+        self.assertEqual(len(self.s.list()), 2)
+        counts, moved = self.apply([self.row(441, "Fix refunds")])                       # 440 missed by the run
+        self.assertEqual((counts["created"], moved), (1, {}))                            # cursor waits at 439
+        import sync
+        self.assertEqual(sync.sheet_cursor(self.s, self.sheet), 439)
+
+    def test_marked_done_in_the_sheet_closes_the_task(self):
+        self.apply([self.row(438)])
+        task = self.s.by_source("sheet", "SHEET1:438")
+        self.apply([], completed=[{"task_id": task["id"], "summary": "Marked Done in the tracker"}])
+        self.assertEqual(self.s.get(task["id"])["status"], "done")
+
+    def test_a_row_about_tracked_work_links_instead_of_duplicating(self):
+        import sync
+        linear, _ = self.s.ingest({"source": "linear", "source_ref": "ENG-77", "title": "Fix missing tax line on invoices"})
+        verdict = {"decisions": [{"item": 0, "same_as_task_id": linear["id"], "reason": "same tax line fix"}]}
+        with mock.patch.object(sync.headless, "judge", return_value=verdict):
+            counts = sync.apply(self.s, {"tasks": [self.row(438, "Fix missing tax line (Acme invoices)")],
+                                         "completed": [], "summary": ""}, {})
+        self.assertEqual((counts["linked"], counts["created"]), (1, 0))
+        self.assertEqual(self.s.by_source("sheet", "SHEET1:438")["id"], linear["id"])
+        self.assertEqual(sync.advance_sheet_cursors(self.s, {"sheets": [self.sheet]}), {"Acme issue tracker": 438})
+
+
 if __name__ == "__main__":
     unittest.main()

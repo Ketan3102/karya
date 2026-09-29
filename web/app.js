@@ -132,6 +132,7 @@ function renderHeader() {
   if (board.sync_running) { dot.className = 'sync-dot running'; label.textContent = 'Syncing…'; return; }
   if (!last) { dot.className = 'sync-dot stale'; label.textContent = 'Never synced'; return; }
   if (last.status === 'error') { dot.className = 'sync-dot error'; label.textContent = 'Sync failed'; $('#syncBtn').title = last.message; return; }
+  if (last.status === 'partial' || last.status === 'incomplete') { dot.className = 'sync-dot stale'; label.textContent = 'Sync partial'; $('#syncBtn').title = last.message; return; }
   const stale = Date.now() - new Date(last.finished_at || last.started_at).getTime() > 13 * 3600 * 1000;
   dot.className = `sync-dot${stale ? ' stale' : ''}`;
   label.textContent = `Synced ${ago(last.finished_at || last.started_at)}`;

@@ -41,6 +41,8 @@ READ_TOOLS = [
     "mcp__claude_ai_Linear__list_comments",
     "mcp__claude_ai_Google_Drive__download_file_content",
     "mcp__claude_ai_Google_Drive__get_file_metadata",
+    "mcp__claude_ai_Box__get_file_content",
+    "mcp__claude_ai_Box__get_file_details",
 ]
 DENY = ["Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch", "Agent",
         "mcp__claude_ai_Slack__slack_send_message", "mcp__claude_ai_Slack__slack_schedule_message",
@@ -48,7 +50,20 @@ DENY = ["Bash", "Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch", "Agent
         "mcp__claude_ai_Linear__save_comment", "mcp__karya",
         "mcp__claude_ai_Google_Drive__create_file", "mcp__claude_ai_Google_Drive__update_file",
         "mcp__claude_ai_Google_Drive__copy_file", "mcp__claude_ai_Google_Drive__share_file",
-        "mcp__claude_ai_Google_Drive__trash_file"]
+        "mcp__claude_ai_Google_Drive__trash_file", "mcp__claude_ai_Box__upload_file", "mcp__claude_ai_Box__copy_file",
+        "mcp__claude_ai_Box__copy_folder", "mcp__claude_ai_Box__create_folder", "mcp__claude_ai_Box__create_file_comment",
+        "mcp__claude_ai_Box__create_metadata_template"]
+# How the sync reads each kind of tracker file, through its claude.ai connector.
+TRACKERS = {
+    "google": {"label": "Google Sheets", "search": "google drive",
+               "changed": "get_file_metadata (modifiedTime)",
+               "read": 'download_file_content with exportMimeType "text/csv" (the first tab, as CSV; it may come back '
+                       "base64-encoded: new rows are at the end, so decoding the header and the last rows is enough)"},
+    "box": {"label": "Box", "search": "box",
+            "changed": "get_file_details (modifiedAt)",
+            "read": "get_file_content (the workbook as text; a cell with line breaks runs over several lines, so a row "
+                    "starts where its key and date do)"},
+}
 SOURCES = ("slack", "gmail", "linear", "sheet")  # what the sync reads, closes and pings about
 # The user-level CLAUDE.md asks interactive sessions to speak summaries and to
 # log their work in Kārya. Neither applies to this job.
@@ -58,7 +73,7 @@ JOB_NOTE = ("You are running as an unattended background job, not an interactive
 
 SCHEMA = {
     "type": "object",
-    "required": ["tasks", "completed", "summary"],
+    "required": ["tasks", "completed", "summary", "unreachable"],
     "properties": {
         "tasks": {"type": "array", "items": {
             "type": "object",
@@ -83,6 +98,8 @@ SCHEMA = {
             "type": "object", "required": ["task_id", "summary"],
             "properties": {"task_id": {"type": "string"}, "summary": {"type": "string"}}}},
         "summary": {"type": "string"},
+        "unreachable": {"type": "array", "items": {"type": "string"},
+                        "description": "Every source that could not be read (tools missing, authorization errors); empty when all were read"},
     },
 }
 
@@ -109,6 +126,7 @@ def build_prompt(store: Store, config: dict[str, Any], since: datetime) -> str:
     gmail = "gmail" in sources and bool(config.get("email"))
     linear = "linear" in sources and bool(config.get("linear_user"))
     sheets = [sh for sh in config.get("sheets") or [] if sh.get("id")] if "sheets" in sources else []
+    kinds = {sh.get("provider", "google") for sh in sheets}
     identity = ", ".join(part for part in (
         f"Slack user <@{config['slack_user_id']}>" if slack else "",
         f"email {config['email']}" if gmail else "",
@@ -122,22 +140,30 @@ def build_prompt(store: Store, config: dict[str, Any], since: datetime) -> str:
         steps.append(f'Linear. List issues assigned to "{config["linear_user"]}" with updatedAt after {linear_since:%Y-%m-%d} (one call with that filter; do not page through the old backlog). Report the open ones as tasks with identifier, title, url, priority and dueDate, and use the ones now Done or Canceled for the reconcile step.')
     if sheets:
         listed = "\n".join(
-            f'   - "{sh.get("name") or sh["id"]}": file id {sh["id"]}, key column "{sh.get("key", "S. No")}", status column '
-            f'"{sh.get("status", "Status")}" (finished when it says {" or ".join(sh.get("done") or ["Done"])}), project '
-            f'{json.dumps(sh.get("project"))}, link {sh.get("url") or "https://docs.google.com/spreadsheets/d/" + sh["id"]}. '
+            f'   - "{sh.get("name") or sh["id"]}" ({TRACKERS[sh.get("provider", "google")]["label"]}): file id {sh["id"]}, '
+            f'key column "{sh.get("key", "S. No")}", status column "{sh.get("status", "Status")}" (finished when it says '
+            f'{" or ".join(sh.get("done") or ["Done"])}), project {json.dumps(sh.get("project"))}, link '
+            f'{sh.get("url") or "https://docs.google.com/spreadsheets/d/" + sh["id"]}. '
             f'Report rows whose key is greater than {sheet_cursor(store, sh)}.' for sh in sheets)
-        steps.append("Google Sheets. Each sheet below is an issue tracker: every row after the header is one issue someone "
-                     "raised. Call download_file_content with the file id and exportMimeType \"text/csv\" (it exports the "
-                     "first tab), once per sheet. Report EVERY row whose key is greater than the number given, as a task: "
-                     "a row in the tracker is an ask, so do not judge whether it is one. source = \"sheet\", source_ref = "
-                     "\"<file id>:<key>\", source_url = the link, project = the sheet's project, requester = whoever the "
-                     "row names as raising it, else null; notes = every filled column of the row, labelled. A row with an "
-                     "empty key is skipped.\n" + listed)
+        how = "\n".join(f'   {TRACKERS[k]["label"]}: check the modified time with {TRACKERS[k]["changed"]}; read it with '
+                         f'{TRACKERS[k]["read"]}.' for k in sorted(kinds))
+        steps.append("Issue-tracker sheets. Each file below is a tracker: every row after the header is one issue someone "
+                     "raised. First check when the file last changed: if that is before the start time above and no open "
+                     "Kārya task below came from it, skip it (nothing new, nothing closed). Otherwise read it, once. "
+                     "Report EVERY row whose key is greater than the number given, as a task: a row in the tracker is an "
+                     "ask, so do not judge whether it is one. source = \"sheet\", source_ref = \"<file id>:<key>\", "
+                     "source_url = the link, project = the file's project, requester = whoever the row names as raising "
+                     "it, else null; notes = every filled column of the row, labelled. A row with an EMPTY key is new too "
+                     "when it comes after the row whose key is the number given (new rows go at the bottom): report it "
+                     "with source_ref = \"<file id>:row:<its date as written>:<its issue or description column>\". When a "
+                     "row that now has a key is the same row as an open Kārya task below whose source_ref has that "
+                     "\":row:\" form (same date and issue), give that task's id as same_as_task_id.\n" + how + "\n" + listed)
     steps.append("Reconcile. For every open Kārya task below that came from slack, gmail, linear or sheet, check whether it is now finished: the Linear issue is Done or Canceled, the Slack or email thread shows it was delivered, answered or withdrawn, or the sheet row's status column says it is finished. Put those in `completed` with its task_id and a one-line summary of what happened.")
     numbered = "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
-    active = (("Slack", slack), ("Gmail", gmail), ("Linear", linear), ("Google Sheets", bool(sheets)))
+    trackers = " and ".join(TRACKERS[k]["label"] for k in sorted(kinds)) + " trackers" if sheets else "trackers"
+    active = (("Slack", slack), ("Gmail", gmail), ("Linear", linear), (trackers, bool(sheets)))
     names = ", ".join(n for n, on in active if on) or "no sources"
-    loads = ", ".join(f'"{"google drive" if n == "Google Sheets" else n.lower()}"' for n, on in active if on)
+    loads = ", ".join([f'"{n.lower()}"' for n, on in active[:3] if on] + [f'"{TRACKERS[k]["search"]}"' for k in sorted(kinds)])
     own_channel = (f"Ignore channel {config['slack_channel_id']} entirely: it is Kārya's own reminder channel. "
                    if config.get("slack_channel_id") else "")
     return f"""You are the intake step of Kārya, {who}'s task tracker. Find every piece of work that other people expect from {who}, or that {who} promised to do, across {names}, and report it as JSON. You only read; you never post, reply or change anything.
@@ -171,7 +197,8 @@ Repeats of already-tracked items are harmless and keep due dates fresh. Do not i
 Open Kārya tasks:
 {json.dumps(open_tasks, ensure_ascii=False)}
 
-summary: one short paragraph of what you checked and how many items you saw in each source."""
+summary: one short paragraph of what you checked and how many items you saw in each source.
+unreachable: every source you could not read (its tools were missing, asked for authorization, or errored), by name, such as "Slack" or "Client issue tracker (Box)". Empty if you read them all. Never report a source as checked when you could not read it."""
 
 
 def run_claude(prompt: str, config: dict[str, Any]) -> dict[str, Any]:
@@ -237,10 +264,22 @@ def judge_duplicates(store: Store, config: dict[str, Any], pending: list[tuple[d
             if d.get("same_as_task_id") in valid and 0 <= d.get("item", -1) < len(pending)}
 
 
+def row_ref(ref: str) -> str:
+    """A tracker row without a key is known by its date and issue text. Spell
+    that the same way every run (case, spacing, length), so it stays one task."""
+    head, sep, tail = str(ref).partition(":row:")
+    if not sep:
+        return ref
+    date, _, text = tail.partition(":")
+    return f"{head}:row:{' '.join(date.split())}:{' '.join(text.lower().split())[:60]}"
+
+
 def apply(store: Store, found: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, int]:
     counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0, "linked": 0, "closed": 0, "errors": 0}
     pending: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     for item in found.get("tasks", []):
+        if item.get("source") == "sheet":
+            item["source_ref"] = row_ref(item["source_ref"])
         try:
             existing = store.by_source(item["source"], item["source_ref"])
             if existing:  # already tracked, under this or a linked reference
@@ -381,8 +420,22 @@ def main() -> int:
             print(f"alarms: {alarms.reconcile(store)}", flush=True)
         except Exception as exc:  # noqa: BLE001 - reminders must not fail the sync
             print(f"alarms: reconcile failed: {exc}", flush=True)
-        message = f"{found.get('summary', '')}\n{json.dumps(counts)}"
-        store.finish_sync(run_id, status="ok", created=counts["created"], updated=counts["updated"],
+        unreachable = [str(u) for u in found.get("unreachable") or []]
+        message = (f"Could not read: {', '.join(unreachable)}\n" if unreachable else "") + f"{found.get('summary', '')}\n{json.dumps(counts)}"
+        if unreachable:
+            # A source that can't be read must never look like a quiet day.
+            print(f"unreachable: {', '.join(unreachable)}", flush=True)
+            try:
+                import notify
+                notify._macos("Kārya couldn't read " + ", ".join(unreachable)[:80],
+                              "Reconnect it in Claude Code (/mcp) or claude.ai settings; the next sync retries.")
+            except Exception:  # noqa: BLE001
+                pass
+        # Slack, Gmail and Linear are read by time window: if one was missed, this run must not move the window
+        # ("incomplete"), or the messages it skipped would never be read. Trackers catch up by row cursor instead.
+        window_missed = any(k in u.lower() for u in unreachable for k in ("slack", "gmail", "linear"))
+        status = "incomplete" if window_missed else "partial" if unreachable else "ok"
+        store.finish_sync(run_id, status=status, created=counts["created"], updated=counts["updated"],
                           closed=counts["closed"], message=message, cost_usd=out.get("total_cost_usd"))
         print(f"[{now_utc()}] {json.dumps(counts)} cost ${out.get('total_cost_usd', 0):.2f}", flush=True)
         if not args.no_notify:

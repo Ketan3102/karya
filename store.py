@@ -930,7 +930,7 @@ class Store:
         return [dict(r) for r in self.db.execute("SELECT * FROM sync_runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
 
     def last_good_sync(self) -> dict[str, Any] | None:
-        row = self.db.execute("SELECT * FROM sync_runs WHERE status = 'ok' ORDER BY id DESC LIMIT 1").fetchone()
+        row = self.db.execute("SELECT * FROM sync_runs WHERE status IN ('ok', 'partial') ORDER BY id DESC LIMIT 1").fetchone()
         return dict(row) if row else None
 
     def record_notification(self, channel: str, ok: bool, text: str, fingerprint: str | None, error: str | None = None) -> None:

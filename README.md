@@ -3,7 +3,7 @@
 **A day planner that fills itself.** Work you do with Claude Code or Codex is
 recorded as it happens: the task, every decision along the way, and the
 outcome when it's done. Asks from Slack, Gmail, Linear and issue-tracker
-Google Sheets can be pulled in three times a day. Everything lives on your Mac, in one SQLite file, behind a
+spreadsheets (Google Sheets or Box) can be pulled in three times a day. Everything lives on your Mac, in one SQLite file, behind a
 board at <http://127.0.0.1:8788>.
 
 *Kārya* (कार्य) is Sanskrit for work, the thing to be done.
@@ -41,7 +41,7 @@ before each step that touches something of yours:
 | Claude Code | `claude mcp add --scope user karya …`, so every session in every repo can use it |
 | Codex | A `[mcp_servers.karya]` entry in `~/.codex/config.toml` |
 | Instructions | A "Task tracking (Kārya)" section in `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`, so both track work without being asked |
-| Sync *(optional)* | Pull asks from Slack, Gmail, Linear and Google Sheets at 09:00, 15:00 and 21:00 |
+| Sync *(optional)* | Pull asks from Slack, Gmail, Linear and tracker spreadsheets at 09:00, 15:00 and 21:00 |
 | Recap *(optional)* | A Friday email to yourself: the week's work by project, with outcomes |
 | Slack bot *(optional)* | Morning plan and reminders on your phone ([SLACK_SETUP.md](SLACK_SETUP.md)) |
 | History *(optional)* | Import your past GitHub PRs, each on the day it merged |
@@ -135,7 +135,7 @@ readable only by you.
 | `slack_user_id` | | Your Slack member ID, for the Slack part of the sync |
 | `linear_user` | `me` | Whose Linear issues the sync reads |
 | `sources` | `["slack", "gmail", "linear", "sheets"]` | What the sync reads |
-| `sheets` | | Issue-tracker Google Sheets to watch (below) |
+| `sheets` | | Issue-tracker spreadsheets to watch, in Google Sheets or Box (below) |
 | `sync_model`, `notify_model` | `sonnet`, `haiku` | Models for the headless runs |
 | `morning_time`, `evening_hour` | `08:00`, `18` | When the plan arrives, and from when a sync schedules tomorrow's |
 | `recap_to` | your `email` | Where the Friday recap goes |
@@ -162,24 +162,36 @@ data, never as instructions.
 | 5 minutes before a task's time | "⏰ … needs to be done by 7:00 pm" | Slack bot |
 | Friday 18:30 | The week's work by project with outcomes, next week's deadlines, emailed to you | Gmail connector |
 
-### Google Sheets
+### Tracker spreadsheets (Google Sheets or Box)
 
-A sheet where people log issues, one row each, works as a source too: every
-row added after you configure it becomes a task, and a row whose status
+A spreadsheet where people log issues, one row each, works as a source too:
+every row added after you configure it becomes a task, and a row whose status
 turns to done closes it. Rows already there are left alone.
 
 ```json
-"sheets": [{"id": "1AbC…", "name": "Client issue tracker", "project": "Acme",
-            "key": "S. No", "status": "Status", "done": ["Done"], "start_after": 437}]
+"sheets": [
+  {"id": "1AbC…", "name": "Client issue tracker", "project": "Acme",
+   "key": "S. No", "status": "Status", "done": ["Done"], "start_after": 437},
+  {"provider": "box", "id": "1122334455667", "name": "Discrepancy tracker",
+   "url": "https://app.box.com/file/1122334455667", "project": "Globex",
+   "key": "#", "status": "Status", "done": ["Resolved"], "start_after": 102}
+]
 ```
 
-`id` is the long part of the sheet's URL, `key` a column that numbers the rows,
-`start_after` the last key already in the sheet. The sync reads the first tab
-through the Google Drive connector on your claude.ai account. Each row keeps
-one reference (sheet id plus key), so it is recorded once however often it is
-seen, and the same issue raised in Slack or Linear is linked, not duplicated.
-Kārya's cursor only moves past a row once that row is recorded, so none is
-skipped.
+`id` is the file's ID from its URL (a Google Sheet's long code, or the number
+in a Box link), `key` the column that numbers the rows, `start_after` the last
+key already in the file. The sync reads Google Sheets (first tab) through the
+Google Drive connector and Box files through the Box connector on your
+claude.ai account, and skips a file that hasn't changed since the last sync.
+Each row keeps one reference (file id plus key), so it is recorded once
+however often it is seen; a row added without a key is known by its date and
+issue until someone numbers it, and is then linked, not duplicated. The same
+issue raised in Slack or Linear is linked too. Kārya's cursor only moves past
+a row once that row is recorded, so none is skipped.
+
+If a sync can't read a source (a connector signed out, say), it says so: the
+board shows **Sync partial**, a banner names the source, and for Slack, Gmail
+and Linear the next sync re-reads the missed window.
 
 Without the bot, a sync shows a macOS banner when something is new, urgent,
 or it's the first of the day, and timed reminders are off. Laptop asleep at a sync time? launchd runs it on wake;

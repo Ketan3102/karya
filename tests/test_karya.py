@@ -814,6 +814,21 @@ class Sheets(Temp):
         self.assertIn('"<file id>:<key>"', prompt)
         self.assertNotIn("Google Sheets. Each sheet", sync.build_prompt(self.s, store_mod.load_config(), since))
 
+    def test_box_and_google_trackers_are_read_their_own_way(self):
+        import sync
+        box = {"provider": "box", "id": "2353", "name": "Globex discrepancy tracker", "key": "#", "status": "Status",
+               "done": ["Resolved"], "start_after": 102, "url": "https://app.box.com/file/2353"}
+        since = datetime.now(timezone.utc) - timedelta(hours=6)
+        prompt = sync.build_prompt(self.s, {**store_mod.load_config(), "sheets": [self.sheet, box]}, since)
+        self.assertIn("get_file_content", prompt)                    # Box
+        self.assertIn('exportMimeType "text/csv"', prompt)           # Google
+        self.assertIn("Report rows whose key is greater than 102", prompt)
+        self.assertIn('finished when it says Resolved', prompt)
+        self.assertIn("Box and Google Sheets trackers", prompt)
+        self.assertIn('"box"', prompt)
+        only_box = sync.build_prompt(self.s, {**store_mod.load_config(), "sheets": [box]}, since)
+        self.assertNotIn("text/csv", only_box)
+
     def test_new_rows_once_and_the_cursor_never_skips_one(self):
         counts, moved = self.apply([self.row(438), self.row(439, "Fix EU rounding")])
         self.assertEqual((counts["created"], moved), (2, {"Acme issue tracker": 439}))
@@ -824,6 +839,38 @@ class Sheets(Temp):
         self.assertEqual((counts["created"], moved), (1, {}))                            # cursor waits at 439
         import sync
         self.assertEqual(sync.sheet_cursor(self.s, self.sheet), 439)
+
+    def test_a_row_without_a_key_is_one_task_until_it_gets_a_key(self):
+        import sync
+        unkeyed = self.row(0, "Fix Z68 from the problem list")
+        unkeyed["source_ref"] = "SHEET1:row:09/10:Z68.37  cannot be picked up from the PROBLEM list"
+        again = dict(unkeyed, source_ref="SHEET1:row: 09/10 :z68.37 cannot be picked up from the problem list")
+        counts, moved = self.apply([unkeyed])
+        counts2, _ = self.apply([again])                                  # spelled a little differently next run
+        self.assertEqual((counts["created"], counts2["created"], counts2["unchanged"], moved), (1, 0, 1, {}))
+        task = self.s.by_source("sheet", "SHEET1:row:09/10:z68.37 cannot be picked up from the problem list")
+        keyed = self.row(438, "Fix Z68 from the problem list", same_as_task_id=task["id"])   # someone filled in the key
+        counts3, moved3 = self.apply([keyed])
+        self.assertEqual((counts3["linked"], counts3["created"], moved3), (1, 0, {"Acme issue tracker": 438}))
+        self.assertEqual(len(self.s.list()), 1)
+
+    def test_an_unreadable_source_is_reported_and_never_moves_the_window(self):
+        import sync
+        run = self.s.begin_sync("2026-09-29T08:00:00Z")
+        self.s.finish_sync(run, status="ok")
+        cases = [(["Slack"], "incomplete", False), (["Acme issue tracker (Box)"], "partial", True), ([], "ok", True)]
+        for unreachable, status, advances in cases:
+            found = {"tasks": [], "completed": [], "summary": "x", "unreachable": unreachable, "total_cost_usd": 0}
+            before = self.s.last_good_sync()["id"]
+            with mock.patch.object(sync, "LOCK", Path(self.dir.name) / "sync.lock"), \
+                 mock.patch.object(sync, "run_claude", return_value={"structured_output": found}), \
+                 mock.patch.object(sync, "Store", return_value=self.s), mock.patch("notify._macos") as banner, \
+                 mock.patch("notify.after_sync", return_value="ok"), mock.patch.object(sys, "argv", ["sync.py"]):
+                self.assertEqual(sync.main(), 0)
+            last = self.s.sync_runs(1)[0]
+            self.assertEqual(last["status"], status)
+            self.assertEqual(self.s.last_good_sync()["id"] != before, advances)
+            self.assertEqual(banner.called, bool(unreachable))
 
     def test_marked_done_in_the_sheet_closes_the_task(self):
         self.apply([self.row(438)])

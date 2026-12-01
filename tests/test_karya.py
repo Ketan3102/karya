@@ -890,5 +890,47 @@ class Sheets(Temp):
         self.assertEqual(sync.advance_sheet_cursors(self.s, {"sheets": [self.sheet]}), {"Acme issue tracker": 438})
 
 
+class Instructions(unittest.TestCase):
+    """The tracking section is opt-in: an update refreshes it, never adds it."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        home = Path(self.dir.name)
+        (home / ".claude").mkdir()
+        (home / ".codex").mkdir()
+        self.claude = home / ".claude/CLAUDE.md"
+        self.codex = home / ".codex/AGENTS.md"
+        self.claude.write_text("# Mine\n\nkeep me\n")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def run_main(self, *argv):
+        import update_instructions as ui
+        with mock.patch.object(ui, "TARGETS", [self.claude, self.codex]), \
+             mock.patch.object(sys, "argv", ["update_instructions.py", *argv]), \
+             mock.patch("builtins.print"):
+            ui.main()
+
+    def test_refresh_never_adds_the_section(self):
+        self.run_main("--refresh")
+        self.assertEqual(self.claude.read_text(), "# Mine\n\nkeep me\n")
+        self.assertFalse(self.codex.exists())
+
+    def test_refresh_updates_a_section_that_is_there(self):
+        self.claude.write_text("# Mine\n\nkeep me\n\n# Task tracking (Kārya)\n\nold text\n")
+        self.run_main("--refresh")
+        text = self.claude.read_text()
+        self.assertIn("keep me", text)
+        self.assertNotIn("old text", text)
+        self.assertIn("karya_start_task", text)
+
+    def test_add_then_remove_leaves_the_file_as_it_was(self):
+        self.run_main()
+        self.assertIn("# Task tracking (Kārya)", self.claude.read_text())
+        self.run_main("--remove")
+        self.assertEqual(self.claude.read_text(), "# Mine\n\nkeep me\n")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -40,7 +40,7 @@ before each step that touches something of yours:
 | The board | A launchd job serving <http://127.0.0.1:8788>, started at every login |
 | Claude Code | `claude mcp add --scope user karya …`, so every session in every repo can use it |
 | Codex | A `[mcp_servers.karya]` entry in `~/.codex/config.toml` |
-| Instructions | A "Task tracking (Kārya)" section in `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`, so both track work without being asked |
+| Instructions *(you choose)* | A "Task tracking (Kārya)" section in `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`, so both track work without being asked. Added only when you say yes; `install.sh update` refreshes it but never adds it |
 | Sync *(optional)* | Pull asks from Slack, Gmail, Linear and tracker spreadsheets at 09:00, 15:00 and 21:00 |
 | Recap *(optional)* | A Friday email to yourself: the week's work by project, with outcomes |
 | Slack bot *(optional)* | Morning plan and reminders on your phone ([SLACK_SETUP.md](SLACK_SETUP.md)) |
@@ -58,6 +58,17 @@ import needs the `gh` CLI, logged in.
 Prefer to look first? `git clone https://github.com/Ketan3102/karya.git ~/karya && ~/karya/install.sh`.
 Keep it outside `~/Desktop`, `~/Documents` and `~/Downloads`: macOS blocks
 background jobs there.
+
+**Unattended** (a coding agent installing it for you, or `--yes`): nothing is
+asked, so pass your answers up front. The instructions are only added with
+`--instructions`.
+
+```sh
+KARYA_NAME=Sam KARYA_EMAIL=sam@example.com ~/karya/install.sh --yes --instructions --sync --recap
+```
+
+`KARYA_TIMEZONE` and `KARYA_SLACK_MEMBER` work the same way. `./install.sh
+instructions` adds the instructions later.
 
 ## Everyday use
 

@@ -17,6 +17,18 @@
 #   ./install.sh update     pull the latest code and reload what is installed
 #   ./install.sh uninstall  remove the jobs, the MCP entries and the instructions (keeps data/)
 #   ./install.sh jobs | mcp redo just that part
+#   ./install.sh instructions   add the tracking instructions (opt-in; see below)
+#
+# Unattended (a coding agent running this for you, or --yes): nothing is asked,
+# so say what you want up front. Your files outside ~/karya are only edited
+# when you ask for it.
+#   --instructions | --no-instructions   add the tracking section to
+#       ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md, or not. Unattended, the
+#       default is not.
+#   --sync     turn on the Slack / Gmail / Linear sync
+#   --recap    with --sync: also the Friday recap email
+#   KARYA_NAME, KARYA_EMAIL, KARYA_TIMEZONE, KARYA_SLACK_MEMBER   answers to
+#       the questions that would otherwise be asked
 #
 # Written for the bash 3.2 that macOS ships. The whole script is read before
 # anything runs (main is called on the last line), so a cut-off download
@@ -28,6 +40,9 @@ DEFAULT_DIR="${KARYA_DIR:-$HOME/karya}"
 AGENTS="$HOME/Library/LaunchAgents"
 LABELS="ai.karya.server ai.karya.sync ai.karya.catchup ai.karya.recap"
 YES=0
+INSTRUCTIONS=ask   # ask | yes | no
+SYNC=0
+RECAP=0
 ROOT=""
 PY=""
 
@@ -36,10 +51,15 @@ note() { printf '  %s\n' "$*"; }
 warn() { printf '\033[33m! %s\033[0m\n' "$*" >&2; }
 die()  { printf '\033[31mx %s\033[0m\n' "$*" >&2; exit 1; }
 
+# Someone is at a terminal to answer. `[ -r /dev/tty ]` is not enough: the
+# device is readable even in a shell with no terminal (a coding agent's), so
+# try to open it.
+interactive() { [ "$YES" = 0 ] && { : </dev/tty; } 2>/dev/null; }
+
 # ask "Question" default(y|n) -> 0 for yes. Reads the terminal, so it works under curl | bash.
 ask() {
   local q="$1" def="${2:-y}" hint reply
-  if [ "$YES" = 1 ] || ! [ -r /dev/tty ]; then [ "$def" = y ]; return; fi
+  if ! interactive; then [ "$def" = y ]; return; fi
   if [ "$def" = y ]; then hint="[Y/n]"; else hint="[y/N]"; fi
   read -r -p "$q $hint " reply </dev/tty || reply=""
   reply="$(printf '%s' "${reply:-$def}" | tr '[:upper:]' '[:lower:]')"
@@ -49,7 +69,7 @@ ask() {
 # prompt "Question" default -> prints the answer
 prompt() {
   local q="$1" def="${2:-}" reply
-  if [ "$YES" = 1 ] || ! [ -r /dev/tty ]; then printf '%s' "$def"; return; fi
+  if ! interactive; then printf '%s' "$def"; return; fi
   if [ -n "$def" ]; then read -r -p "$q [$def]: " reply </dev/tty || reply=""; else read -r -p "$q: " reply </dev/tty || reply=""; fi
   printf '%s' "${reply:-$def}"
 }
@@ -118,9 +138,9 @@ configure() {
     return
   fi
   say "About you (kept in $ROOT/config.json, readable only by you)"
-  name="$(prompt "Your name" "$(id -F 2>/dev/null | awk '{print $1}' || true)")"
-  email="$(prompt "Your email (for the Gmail sync and the recap)" "$(git config --global user.email 2>/dev/null || true)")"
-  tz="$(readlink /etc/localtime 2>/dev/null | sed 's#.*zoneinfo/##' || true)"
+  name="$(prompt "Your name" "${KARYA_NAME:-$(id -F 2>/dev/null | awk '{print $1}' || true)}")"
+  email="$(prompt "Your email (for the Gmail sync and the recap)" "${KARYA_EMAIL:-$(git config --global user.email 2>/dev/null || true)}")"
+  tz="${KARYA_TIMEZONE:-$(readlink /etc/localtime 2>/dev/null | sed 's#.*zoneinfo/##' || true)}"
   claude_bin="$(command -v claude 2>/dev/null || echo "$HOME/.local/bin/claude")"
   write_config name "$(json_str "$name")" email "$(json_str "$email")" timezone "$(json_str "${tz:-UTC}")" \
                claude_bin "$(json_str "$claude_bin")"
@@ -200,14 +220,33 @@ sync_setup() {
   say "Sync (optional)"
   note "Three times a day a headless Claude run reads your Slack, Gmail and Linear (read-only) through the"
   note "connectors on your claude.ai account, and adds what people ask of you. It uses your Claude plan."
-  if ask "Turn on the Slack / Gmail / Linear sync?" n; then
+  if [ "$SYNC" = 1 ] || ask "Turn on the Slack / Gmail / Linear sync?" n; then
     local member
-    member="$(prompt "Your Slack member ID (Slack > your profile > ... > Copy member ID; blank leaves Slack out)" "")"
+    member="$(prompt "Your Slack member ID (Slack > your profile > ... > Copy member ID; blank leaves Slack out)" "${KARYA_SLACK_MEMBER:-}")"
     if [ -n "$member" ]; then write_config slack_user_id "$(json_str "$member")"; fi
     load_job ai.karya.sync
     load_job ai.karya.catchup
     note "connect Slack, Gmail and Linear at https://claude.ai/settings/connectors if you haven't yet"
-    if ask "Also email yourself a recap of the week's work every Friday at 18:30?" n; then load_job ai.karya.recap; fi
+    if [ "$RECAP" = 1 ] || ask "Also email yourself a recap of the week's work every Friday at 18:30?" n; then load_job ai.karya.recap; fi
+  fi
+}
+
+# The tracking section in ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md. Opt-in:
+# added only when asked for (--instructions, or a yes at the terminal).
+instructions_setup() {
+  local add=0
+  case "$INSTRUCTIONS" in
+    yes) add=1 ;;
+    no)  add=0 ;;
+    *)   if interactive; then
+           if ask "Add Kārya's instructions to ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md, so they track your work without being asked?" y; then add=1; fi
+         fi ;;
+  esac
+  if [ "$add" = 1 ]; then
+    "$PY" "$ROOT/update_instructions.py" | sed 's/^/  /'
+  else
+    note "Instructions not added. Your agents can still use the karya tools when you ask."
+    note "Add them later: $ROOT/install.sh instructions"
   fi
 }
 
@@ -246,9 +285,7 @@ install_all() {
   load_job ai.karya.server
   say "Claude Code and Codex"
   register_mcp
-  if ask "Add Kārya's instructions to ~/.claude/CLAUDE.md and ~/.codex/AGENTS.md, so they track your work without being asked?" y; then
-    "$PY" "$ROOT/update_instructions.py" | sed 's/^/  /'
-  fi
+  instructions_setup
   sync_setup
   slack_bot_setup
   backfill_setup
@@ -265,8 +302,12 @@ main() {
   for arg in "$@"; do
     case "$arg" in
       --yes|-y) YES=1 ;;
-      install|update|uninstall|jobs|mcp) cmd="$arg" ;;
-      -h|--help) printf '%s\n' "Kārya installer: ./install.sh [--yes] [install|update|uninstall|jobs|mcp]  (details at the top of install.sh)"; exit 0 ;;
+      --instructions) INSTRUCTIONS=yes ;;
+      --no-instructions) INSTRUCTIONS=no ;;
+      --sync) SYNC=1 ;;
+      --recap) RECAP=1 ;;
+      install|update|uninstall|jobs|mcp|instructions) cmd="$arg" ;;
+      -h|--help) printf '%s\n' "Kārya installer: ./install.sh [--yes] [--instructions|--no-instructions] [--sync [--recap]] [install|update|uninstall|jobs|mcp|instructions]  (details at the top of install.sh)"; exit 0 ;;
       *) die "unknown option: $arg (try --help)" ;;
     esac
   done
@@ -280,7 +321,7 @@ main() {
       git -C "$ROOT" pull --ff-only
       reload_jobs
       register_mcp
-      "$PY" "$ROOT/update_instructions.py" | sed 's/^/  /'
+      "$PY" "$ROOT/update_instructions.py" --refresh | sed 's/^/  /'
       say "Updated." ;;
     uninstall)
       PY="$(find_python)" || die "Python 3.9+ not found"
@@ -291,6 +332,7 @@ main() {
       say "Kārya is uninstalled. Your tasks are still in $ROOT/data; delete $ROOT to remove everything." ;;
     jobs) PY="$(find_python)" || die "Python 3.9+ not found"; reload_jobs ;;
     mcp)  PY="$(find_python)" || die "Python 3.9+ not found"; register_mcp ;;
+    instructions) PY="$(find_python)" || die "Python 3.9+ not found"; "$PY" "$ROOT/update_instructions.py" | sed 's/^/  /' ;;
   esac
 }
 
